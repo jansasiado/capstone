@@ -50,6 +50,14 @@
 #include "gcfr_regs.h"
 #include "cnn_1.h"
 #include "weights_1.h"
+#include "FreeRTOSConfig.h"
+
+static void (*s_cnn_isr_cb)(void) = NULL;
+
+void cnn_register_isr_cb(void (*cb)(void))
+{
+    s_cnn_isr_cb = cb;
+}
 
 void CNN_ISR(void)
 {
@@ -65,6 +73,9 @@ void CNN_ISR(void)
 #else
     cnn_time = 1;
 #endif
+    if (s_cnn_isr_cb != NULL) {
+        s_cnn_isr_cb();
+    }
 }
 
 int cnn_continue(void)
@@ -1125,6 +1136,7 @@ int cnn_enable(uint32_t clock_source, uint32_t clock_divider)
     MXC_SYS_ClockEnable(MXC_SYS_PERIPH_CLOCK_CNN); // Enable CNN clock
 
     MXC_NVIC_SetVector(CNN_IRQn, CNN_ISR); // Set CNN complete vector
+    NVIC_SetPriority(CNN_IRQn, configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY);
 
     return CNN_OK;
 }

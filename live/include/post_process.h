@@ -57,3 +57,4 @@ void cxcy_to_xy(float *xy, float *cxcy);
 void localize_objects(void);
 void box_sanity_check(float *xy);
 void get_max_probable_box(void);
+int post_process_detect(uint8_t out_box[4]);

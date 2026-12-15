@@ -50,9 +50,15 @@
 
 #define LOW_LIGHT_THRESHOLD 20
 
+#include <stdint.h>
+#include "FreeRTOS.h"
+#include "semphr.h"
+
 // Data input: HWC (little data): 160x120x3
 #define DATA_SIZE_IN_DET (224 * 168 * 3)
 
-int face_detection(void);
+uint8_t frame_compute_avg_luma(const uint8_t *raw, uint32_t w, uint32_t h);
+int face_detect_run_cnn(const uint8_t *raw, SemaphoreHandle_t cnn_done_sem, uint8_t out_box[4],
+                        uint32_t *out_ms);
 
 #endif // _FACEDETECTION_H_

@@ -27,7 +27,7 @@
 
 #define S_MODULE_NAME "post_proc"
 
-uint8_t box[4]; // x1, y1, x2, y2
+static uint8_t box[4]; // x1, y1, x2, y2
 
 const int dims[NUM_SCALES][2] = { { 28, 21 }, { 7, 5 } };
 // NUM_PRIORS_PER_AR = SQUARE(dims[0]) + SQUARE(dims[1]) + SQUARE(dims[2]) + SQUARE(dims[3])
@@ -44,7 +44,7 @@ static uint16_t nms_scores[NUM_CLASSES - 2][MAX_PRIORS];
 static uint16_t nms_indices[NUM_CLASSES - 2][MAX_PRIORS];
 static uint8_t nms_removed[NUM_CLASSES - 2][MAX_PRIORS] = { 0 };
 static int num_nms_priors[NUM_CLASSES - 2] = { 0 };
-volatile uint8_t face_detected = 0;
+static volatile uint8_t face_detected = 0;
 
 int get_prior_idx(int ar_idx, int scale_idx, int rel_idx)
 {
@@ -515,4 +515,19 @@ void localize_objects(void)
         draw_obj_rect(max_xy, IMAGE_SIZE_X, IMAGE_SIZE_Y);
     }
 #endif
+}
+
+int post_process_detect(uint8_t out_box[4])
+{
+    face_detected = 0;
+    get_priors();
+#ifdef RETURN_MAX_PROB
+    get_max_probable_box();
+#else
+    localize_objects();
+#endif
+    if (face_detected && out_box != NULL) {
+        memcpy(out_box, box, sizeof(box));
+    }
+    return face_detected ? 1 : 0;
 }

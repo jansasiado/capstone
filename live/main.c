@@ -1,7 +1,8 @@
 /*
- * Desk Robot - LIVE doze test (no SD card, no FaceID).
- * Face detection (cnn_1) -> crop (capture.c) -> doze CNN (cnn_doze.c) on every frame.
- * LED: green = awake, blue = asleep, red = no face. Serial: one line per frame.
+ * Desk Robot - FreeRTOS LIVE doze & tracking firmware (MAX78000FTHR).
+ * 7-task RMS architecture:
+ *   TrackTask (P4) -> CaptureTask (P3) -> DetectTask (P2) -> ClassifyTask (P2)
+ *   -> BehaviourTask (P2) -> OutputTask (P1) / LoggerTask (P0)
  */
 #define S_MODULE_NAME "live"
 
@@ -14,17 +15,14 @@
 #include "camera.h"
 #include "icc.h"
 #include "rtc.h"
-#include "cnn_1.h"
 #include "MAXCAM_Debug.h"
 #include "facedetection.h"
-#include "post_process.h"
-#include "utils.h"
-#include "doze.h"
+#include "actuators.h"
+#include "timing_gpio.h"
+#include "rtos_app.h"
 
 #define CONSOLE_BAUD 115200
-#define ALERT_MS 2500   // "dozing" alert after this long asleep without a break
 
-extern volatile uint8_t face_detected;
 mxc_uart_regs_t *CommUart;
 
 int main(void)
@@ -37,14 +35,14 @@ int main(void)
     MXC_Delay(200000);           // wait for the PMIC 1.8 V rail
     Camera_Power(POWER_ON);
     MXC_ICC_Enable(MXC_ICC0);
-    MXC_SYS_Clock_Select(MXC_SYS_CLOCK_IPO);   // 100 MHz
+    MXC_SYS_Clock_Select(MXC_SYS_CLOCK_IPO); // 100 MHz
     SystemCoreClockUpdate();
 
     ConsoleUart = MXC_UART_GET_UART(CONSOLE_UART);
     if ((error = MXC_UART_Init(ConsoleUart, CONSOLE_BAUD, MXC_UART_IBRO_CLK)) != E_NO_ERROR) {
         return error;
     }
-    PR_INFO("\n\nDesk Robot LIVE doze test");
+    PR_INFO("\n\nDesk Robot FreeRTOS firmware");
 
     MXC_RTC_Init(0, 0);
     MXC_RTC_Start();
@@ -61,47 +59,24 @@ int main(void)
         PR_ERR("Camera setup error %d", error);
         return error;
     }
-    camera_write_reg(0x11, 0x80);   // double PCLK
+    camera_write_reg(0x11, 0x80); // double PCLK
 #ifndef ROTATE_FEATHER_BOARD
     camera_set_vflip(0);
 #endif
 
-    PR_INFO("Green = awake, blue = asleep, red = no face.");
-    uint32_t asleep_since = 0;
-    int was_asleep = 0;
-
-    while (1) {
-        face_detection();
-
-        if (!face_detected) {
-            LED_On(LED_RED);
-            LED_Off(LED_GREEN);
-            LED_Off(LED_BLUE);
-            was_asleep = 0;
-            PR_INFO("no face");
-            continue;
-        }
-        face_detected = 0;
-        LED_Off(LED_RED);
-
-        int permille;
-        uint32_t t0 = utils_get_time_ms();
-        int asleep = doze_classify(&permille);
-        int32_t ms = (int32_t)(utils_get_time_ms() - t0);
-
-        if (asleep) {
-            LED_Off(LED_GREEN);
-            LED_On(LED_BLUE);
-            if (!was_asleep) asleep_since = utils_get_time_ms();
-        } else {
-            LED_Off(LED_BLUE);
-            LED_On(LED_GREEN);
-        }
-        was_asleep = asleep;
-        int32_t asleep_for = asleep ? (int32_t)(utils_get_time_ms() - asleep_since) : 0;
-
-        PR_INFO("%s  p(asleep)=%3d.%d%%  doze CNN %3d ms%s", asleep ? "ASLEEP" : "awake ",
-                permille / 10, permille % 10, (int)ms,
-                asleep_for > ALERT_MS ? "   <<< DOZING ALERT" : "");
+    /* Peripheral & actuator initialization before starting FreeRTOS scheduler */
+    timing_gpio_init();
+    if ((error = servo_init()) != E_NO_ERROR) {
+        PR_WARN("Servo init error %d", error);
     }
+    buzzer_init();
+    if (oled_init() != E_NO_ERROR) {
+        PR_WARN("OLED not detected on I2C1 (0x3C), continuing without OLED");
+    }
+
+    rtos_app_install_camera_isr();
+    rtos_app_start();
+
+    PR_ERR("Scheduler exited unexpectedly");
+    for (;;) {}
 }

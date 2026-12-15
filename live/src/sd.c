@@ -18,6 +18,7 @@
  *
  ******************************************************************************/
 
+#if defined(LIB_SDHC) && (LIB_SDHC == 1)
 /***** Includes *****/
 #include <stdio.h>
 #include <stdint.h>
@@ -267,3 +268,4 @@ int cnn_2_load_weights_from_SD(void)
 
     return CNN_OK;
 }
+#endif /* LIB_SDHC */

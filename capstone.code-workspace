@@ -7,6 +7,29 @@
   ],
   "settings": {
     "cfs.configureWorkspace": "Yes",
-    "cfs.activeContext": "live"
+    "cfs.activeContext": "live",
+    "cfs.traceCapture.configuration": {
+      "source": {
+        "type": "uart",
+        "serialPort": "",
+        "baudRate": 115200
+      },
+      "buildDir": "live/build",
+      "elfFile": "live/build/zephyr/zephyr.elf",
+      "outputDirectory": "live/tracefiles",
+      "autoReset": false,
+      "aiModels": [],
+      "isLiveTracingEnabled": false,
+      "tcpServerHost": "127.0.0.1",
+      "tcpServerPort": 5000,
+      "backendHost": "127.0.0.1",
+      "backendPort": 8000
+    },
+    "zephelin.tcpServerHost": "127.0.0.1",
+    "zephelin.tcpServerPort": 5000,
+    "zephelin.backendHost": "127.0.0.1",
+    "zephelin.backendPort": 8000,
+    "zephelin.buildDir": "c:\\Users\\jansa\\Documents\\reqs\\up\\acads\\eee\\197aes\\capstone\\live\\build",
+    "zephelin.tflmModelPaths": []
   }
 }

@@ -88,6 +88,9 @@ void memcpy32_const(uint32_t *dst, int n);
 /* Enable clocks and power to accelerator, enable interrupt */
 int cnn_enable(uint32_t clock_source, uint32_t clock_divider);
 
+/* Register an ISR callback invoked when CNN inference completes */
+void cnn_register_isr_cb(void (*cb)(void));
+
 /* Disable clocks and power to accelerator */
 int cnn_disable(void);
 

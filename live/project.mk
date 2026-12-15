@@ -61,8 +61,11 @@ VPATH += TFT/fthr
 FONTS = LiberationSans16x16
 endif
 
-# Enable the SDHC library
-LIB_SDHC = 1
+# Enable FreeRTOS inside ADI MSDK
+LIB_FREERTOS = 1
+
+# Disable SDHC/FatFS for live firmware to reclaim SRAM and flash
+LIB_SDHC = 0
 # Include a custom ffconf.h file that disables exFAT support.  exFAT support requires additional flash and RAM.
 # - FF_FS_EXFAT = 0
 FATFS_VERSION = ff15

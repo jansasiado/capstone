@@ -1,6 +1,6 @@
 /******************************************************************************
  *
- * Copyright (C) 2022-2023 Maxim Integrated Products, Inc. (now owned by 
+ * Copyright (C) 2022-2023 Maxim Integrated Products, Inc. (now owned by
  * Analog Devices, Inc.),
  * Copyright (C) 2023-2024 Analog Devices, Inc.
  *
@@ -19,234 +19,100 @@
  ******************************************************************************/
 #include <string.h>
 
+#include "FreeRTOS.h"
+#include "semphr.h"
 #include "board.h"
 #include "mxc_device.h"
-#include "mxc_delay.h"
 #include "mxc.h"
 #include "utils.h"
 #include "camera.h"
 #include "facedetection.h"
 #include "post_process.h"
-#include "utils.h"
 #include "MAXCAM_Debug.h"
 #include "cnn_1.h"
-#ifdef BOARD_FTHR_REVA
-#include "tft_ili9341.h"
-#endif
-#include "led.h"
-#include "lp.h"
 
 #define S_MODULE_NAME "facedetection"
-#define PRINT_TIME 0 // 0 to remove the three timing lines per frame
 
-/************************************ VARIABLES ******************************/
-volatile uint32_t cnn_time; // Stopwatch
+volatile uint32_t cnn_time; // Stopwatch updated by CNN_ISR
 
-static void run_cnn_1(int x_offset, int y_offset);
-
-#ifdef TFT_ENABLE
-static int g_dma_channel_tft = 1;
-static uint8_t *rx_data = NULL;
-static void setup_dma_tft(uint32_t *src_ptr)
+uint8_t frame_compute_avg_luma(const uint8_t *raw, uint32_t w, uint32_t h)
 {
-    printf("TFT DMA setup\n");
-    // TFT DMA
-    MXC_DMA->ch[g_dma_channel_tft].status = MXC_F_DMA_STATUS_CTZ_IF; // Clear CTZ status flag
-    MXC_DMA->ch[g_dma_channel_tft].dst = (uint32_t)rx_data; // Cast Pointer
-    MXC_DMA->ch[g_dma_channel_tft].src = (uint32_t)src_ptr;
-    MXC_DMA->ch[g_dma_channel_tft].cnt = IMAGE_XRES * IMAGE_YRES;
+    if (raw == NULL || w == 0 || h == 0) {
+        return 0;
+    }
 
-    MXC_DMA->ch[g_dma_channel_tft].ctrl =
-        ((0x1 << MXC_F_DMA_CTRL_CTZ_IE_POS) + (0x0 << MXC_F_DMA_CTRL_DIS_IE_POS) +
-         (0x1 << MXC_F_DMA_CTRL_BURST_SIZE_POS) + (0x0 << MXC_F_DMA_CTRL_DSTINC_POS) +
-         (0x1 << MXC_F_DMA_CTRL_DSTWD_POS) + (0x1 << MXC_F_DMA_CTRL_SRCINC_POS) +
-         (0x1 << MXC_F_DMA_CTRL_SRCWD_POS) + (0x0 << MXC_F_DMA_CTRL_TO_CLKDIV_POS) +
-         (0x0 << MXC_F_DMA_CTRL_TO_WAIT_POS) + (0x2F << MXC_F_DMA_CTRL_REQUEST_POS) + // SPI0 -> TFT
-         (0x0 << MXC_F_DMA_CTRL_PRI_POS) + // High Priority
-         (0x0 << MXC_F_DMA_CTRL_RLDEN_POS) // Disable Reload
-        );
+    uint32_t total_pixels = w * h;
+    uint32_t sum = 0;
+    uint32_t count = 0;
 
-    MXC_SPI0->ctrl0 &= ~(MXC_F_SPI_CTRL0_EN);
-    MXC_SETFIELD(MXC_SPI0->ctrl1, MXC_F_SPI_CTRL1_TX_NUM_CHAR,
-                 (IMAGE_XRES * IMAGE_YRES) << MXC_F_SPI_CTRL1_TX_NUM_CHAR_POS);
-    MXC_SPI0->dma |= (MXC_F_SPI_DMA_TX_FLUSH | MXC_F_SPI_DMA_RX_FLUSH);
+    for (uint32_t idx = 0; idx < total_pixels; idx += 4) {
+        const uint8_t *p = raw + (idx * BYTE_PER_PIXEL);
+        uint8_t r = p[0] & 0xF8;
+        uint8_t g = (uint8_t)((p[0] << 5) | ((p[1] & 0xE0) >> 3));
+        uint8_t b = (uint8_t)(p[1] << 3);
+        uint32_t y = (uint32_t)((r * 77U + g * 150U + b * 29U) >> 8);
+        sum += y;
+        count++;
+    }
 
-    // Clear SPI master done flag
-    MXC_SPI0->intfl = MXC_F_SPI_INTFL_MST_DONE;
-    MXC_SETFIELD(MXC_SPI0->dma, MXC_F_SPI_DMA_TX_THD_VAL, 0x10 << MXC_F_SPI_DMA_TX_THD_VAL_POS);
-    MXC_SPI0->dma |= (MXC_F_SPI_DMA_TX_FIFO_EN);
-    MXC_SPI0->dma |= (MXC_F_SPI_DMA_DMA_TX_EN);
-    MXC_SPI0->ctrl0 |= (MXC_F_SPI_CTRL0_EN);
+    return (count > 0) ? (uint8_t)(sum / count) : 0;
 }
 
-static void start_tft_dma(uint32_t *src_ptr)
+int face_detect_run_cnn(const uint8_t *raw, SemaphoreHandle_t cnn_done_sem, uint8_t out_box[4],
+                        uint32_t *out_ms)
 {
-    while ((MXC_DMA->ch[g_dma_channel_tft].status & MXC_F_DMA_STATUS_STATUS)) {
-        {
-        }
+    if (raw == NULL || cnn_done_sem == NULL) {
+        return -1;
     }
 
-    if (MXC_DMA->ch[g_dma_channel_tft].status & MXC_F_DMA_STATUS_CTZ_IF) {
-        MXC_DMA->ch[g_dma_channel_tft].status = MXC_F_DMA_STATUS_CTZ_IF;
-    }
+    uint32_t t0 = utils_get_time_ms();
 
-    MXC_DMA->ch[g_dma_channel_tft].cnt = IMAGE_XRES * IMAGE_YRES;
-    MXC_DMA->ch[g_dma_channel_tft].src = (uint32_t)src_ptr;
+    /* Drain any stale completion token before starting CNN */
+    (void)xSemaphoreTake(cnn_done_sem, 0);
+    cnn_time = 0;
 
-    // Enable DMA channel
-    MXC_DMA->ch[g_dma_channel_tft].ctrl += (0x1 << MXC_F_DMA_CTRL_EN_POS);
-    // Start DMA
-    MXC_SPI0->ctrl0 |= MXC_F_SPI_CTRL0_START;
-}
-#endif
-
-int face_detection(void)
-{
-#if (PRINT_TIME == 1)
-    uint32_t start_time = utils_get_time_ms();
-    uint32_t capture_time, process_time, total_time;
-#endif
-    // Capture the image
-    camera_start_capture_image();
-    /* Sleep until camera interrupt */
-    MXC_LP_EnterSleepMode();
-#ifdef TFT_ENABLE
-    MXC_TFT_Stream(X_START, Y_START, IMAGE_XRES, IMAGE_YRES);
-#endif
-
-    /* Check for received image */
-    if (camera_is_image_rcv()) {
-        PR_DEBUG("Image received\n");
-#if (PRINT_TIME == 1)
-        capture_time = utils_get_time_ms() - start_time;
-        process_time =
-            utils_get_time_ms(); // Mark the start of process_time.  Var will be re-used to re-calculate itself.
-#endif
-
-#ifdef IMAGE_TO_UART
-        break;
-#endif
-
-        // Enable CNN peripheral, enable CNN interrupt, turn on CNN clock
-        // CNN clock: 50 MHz div 1
-        cnn_enable(MXC_S_GCR_PCLKDIV_CNNCLKSEL_PCLK, MXC_S_GCR_PCLKDIV_CNNCLKDIV_DIV1);
-        /* Configure CNN 1 to detect a face */
-        cnn_1_init(); // Bring CNN state machine into consistent state
-        cnn_1_load_weights(); // Load CNN kernels
-        cnn_1_load_bias(); // Load CNN bias
-        cnn_1_configure(); // Configure CNN state machine
-
-        /* Run CNN on time on original and shifted images */
-        run_cnn_1(0, 0);
-
-#if (PRINT_TIME == 1)
-        process_time = utils_get_time_ms() - process_time;
-        total_time = utils_get_time_ms() - start_time;
-#endif
-
-#if (PRINT_TIME == 1)
-        PR_INFO("Image Capture Time : %dms", capture_time);
-        PR_INFO("FaceDetect Process Time : %dms", process_time);
-        PR_INFO("Total FaceDetect Time : %dms", total_time);
-#endif
-    }
-
-    return 0;
-}
-
-static void run_cnn_1(int x_offset, int y_offset)
-{
-    uint32_t imgLen;
-    uint32_t w, h;
-    /* Get current time */
-    uint32_t pass_time = 0;
-    uint8_t *raw;
-    // Get the details of the image from the camera driver.
-    camera_get_image(&raw, &imgLen, &w, &h);
-
-#ifdef TFT_ENABLE
-#ifdef BOARD_FTHR_REVA
-    int dma_time = utils_get_time_ms();
-    setup_dma_tft((uint32_t *)raw);
-    start_tft_dma((uint32_t *)raw);
-    // Wait for DMA to finish
-    while ((MXC_DMA->ch[g_dma_channel_tft].status & MXC_F_DMA_STATUS_STATUS)) {
-        {
-        }
-    }
-
-    setup_dma_tft((uint32_t *)(raw + IMAGE_XRES * IMAGE_YRES));
-    // Send a second half of captured image to TFT
-    start_tft_dma((uint32_t *)(raw + IMAGE_XRES * IMAGE_YRES));
-    // Wait for DMA to finish
-    while ((MXC_DMA->ch[g_dma_channel_tft].status & MXC_F_DMA_STATUS_STATUS)) {
-        {
-        }
-    }
-    PR_DEBUG("DMA time : %d", utils_get_time_ms() - dma_time);
-    //MXC_TFT_ShowImageCameraRGB565(X_START, Y_START, raw, w, h);
-
-#endif
-#endif
-
+    // Enable CNN peripheral, enable CNN interrupt, turn on CNN clock (50 MHz div 1)
+    cnn_enable(MXC_S_GCR_PCLKDIV_CNNCLKSEL_PCLK, MXC_S_GCR_PCLKDIV_CNNCLKDIV_DIV1);
+    cnn_1_init();
+    cnn_1_load_weights();
+    cnn_1_load_bias();
+    cnn_1_configure();
     cnn_start();
 
-    //PR_INFO("CNN initialization time : %d", utils_get_time_ms() - pass_time);
+    for (int i = 0; i < HEIGHT_DET; i++) {
+        const uint8_t *data = raw + ((IMAGE_H - WIDTH_DET) / 2) * IMAGE_W * BYTE_PER_PIXEL;
+        data += (((IMAGE_W - HEIGHT_DET) / 2) + i) * BYTE_PER_PIXEL;
+        for (int j = 0; j < WIDTH_DET; j++) {
+            uint8_t ur = (uint8_t)(data[j * BYTE_PER_PIXEL * IMAGE_W] & 0xF8);
+            uint8_t ug = (uint8_t)((data[j * BYTE_PER_PIXEL * IMAGE_W] << 5) |
+                                   ((data[j * BYTE_PER_PIXEL * IMAGE_W + 1] & 0xE0) >> 3));
+            uint8_t ub = (uint8_t)(data[j * BYTE_PER_PIXEL * IMAGE_W + 1] << 3);
+            int8_t r = (int8_t)(ur - 128);
+            int8_t g = (int8_t)(ug - 128);
+            int8_t b = (int8_t)(ub - 128);
 
-    uint8_t *data = raw;
-
-    pass_time = utils_get_time_ms();
-
-    for (int i = y_offset; i < HEIGHT_DET + y_offset; i++) {
-        data = raw + ((IMAGE_H - (WIDTH_DET)) / 2) * IMAGE_W * BYTE_PER_PIXEL;
-        data += (((IMAGE_W - (HEIGHT_DET)) / 2) + i) * BYTE_PER_PIXEL;
-        for (int j = x_offset; j < WIDTH_DET + x_offset; j++) {
-            uint8_t ur, ug, ub;
-            int8_t r, g, b;
-            uint32_t number;
-
-            ub = (uint8_t)(data[j * BYTE_PER_PIXEL * IMAGE_W + 1] << 3);
-            ug = (uint8_t)((data[j * BYTE_PER_PIXEL * IMAGE_W] << 5) |
-                           ((data[j * BYTE_PER_PIXEL * IMAGE_W + 1] & 0xE0) >> 3));
-            ur = (uint8_t)(data[j * BYTE_PER_PIXEL * IMAGE_W] & 0xF8);
-            b = ub - 128;
-            g = ug - 128;
-            r = ur - 128;
-
-            // Loading data into the CNN fifo
-            while (((*((volatile uint32_t *)0x50000004) & 1)) != 0) {}
             // Wait for FIFO 0
+            while (((*((volatile uint32_t *)0x50000004) & 1)) != 0) {}
 
-            number = 0x00FFFFFF & ((((uint8_t)b) << 16) | (((uint8_t)g) << 8) | ((uint8_t)r));
-
-            *((volatile uint32_t *)0x50000008) = number; // Write FIFO 0
+            uint32_t number =
+                0x00FFFFFF & ((((uint8_t)b) << 16) | (((uint8_t)g) << 8) | ((uint8_t)r));
+            *((volatile uint32_t *)0x50000008) = number;
         }
     }
 
-    int cnn_load_time = utils_get_time_ms() - pass_time;
-    PR_DEBUG("CNN load data time : %dms", cnn_load_time);
-
-    pass_time = utils_get_time_ms();
-
-    // Disable Deep Sleep mode
-    SCB->SCR &= ~SCB_SCR_SLEEPDEEP_Msk;
-
-    // CNN interrupt wakes up CPU from sleep mode
-    while (cnn_time == 0) {
-        asm volatile("wfi"); // Sleep and wait for CNN interrupt
+    if (xSemaphoreTake(cnn_done_sem, pdMS_TO_TICKS(500)) != pdTRUE) {
+        cnn_disable();
+        if (out_ms != NULL) {
+            *out_ms = utils_get_time_ms() - t0;
+        }
+        return -1;
     }
 
-    PR_DEBUG("CNN wait time : %dms", utils_get_time_ms() - pass_time);
-
-    uint32_t post_process_time = utils_get_time_ms();
-    get_priors();
-#ifdef RETURN_MAX_PROB
-    get_max_probable_box();
-#else
-    localize_objects();
-#endif
-    PR_DEBUG("CNN post process time : %dms", utils_get_time_ms() - post_process_time);
-    // Power off CNN after unloading result to clear all CNN registers.
-    // It's needed to load and run other CNN model
+    int detected = post_process_detect(out_box);
     cnn_disable();
+
+    if (out_ms != NULL) {
+        *out_ms = utils_get_time_ms() - t0;
+    }
+    return detected;
 }
