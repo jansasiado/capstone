@@ -1,0 +1,12 @@
+{
+  "folders": [
+    {
+      "name": "live",
+      "path": "live"
+    }
+  ],
+  "settings": {
+    "cfs.configureWorkspace": "Yes",
+    "cfs.activeContext": "live"
+  }
+}
