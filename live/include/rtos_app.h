@@ -10,6 +10,15 @@
 #include "event_groups.h"
 #include "stream_buffer.h"
 
+/* Monotonic milliseconds from the FreeRTOS tick (configTICK_RATE_HZ = 1000).
+ * Used instead of the RTC-based utils_get_time_ms(), which reads seconds and
+ * sub-seconds separately and can come out 1 s behind. With unsigned
+ * differences that wrapped to ~4e9 and passed ALERT_MS / IDLE_TIMEOUT_MS. */
+static inline uint32_t now_ms(void)
+{
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
 /* Rate Monotonic Scheduling (RMS) task priorities */
 #define PRIO_TRACK      4
 #define PRIO_CAPTURE    3

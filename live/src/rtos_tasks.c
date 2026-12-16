@@ -27,6 +27,14 @@
 #define SMUG_DURATION_MS 3000U
 #define LOG_BUF_BYTES    512U
 
+/* Per-frame verdicts are wrong about 1 frame in 9 on the held-out test set,
+ * so the FSM acts on a vote over the last VOTE_WINDOW classified frames. */
+#define VOTE_WINDOW      5U
+#define VOTE_MASK        ((1U << VOTE_WINDOW) - 1U)
+#define VOTE_ENTER       4      /* asleep votes needed to start the asleep timer */
+#define VOTE_STAY        2      /* asleep votes needed to keep it running */
+#define NO_FACE_GRACE_MS 1000U  /* a face lost for less than this keeps the timer */
+
 /* External PCIF handler from MSDK camera.c */
 extern void camera_irq_handler(void);
 
@@ -198,7 +206,7 @@ static void vTrackTask(void *pvParameters)
         (void)xQueuePeek(q_face_box, &box_msg, 0);
 
         bool box_fresh = box_msg.valid &&
-                         ((utils_get_time_ms() - box_msg.ts_ms) <= TRACK_BOX_STALE_MS);
+                         ((now_ms() - box_msg.ts_ms) <= TRACK_BOX_STALE_MS);
 
         if (mode_msg.mode != TRACK_SHAKE_NO) {
             shake_tick = 0;
@@ -320,7 +328,7 @@ static void vCaptureTask(void *pvParameters)
             .w = w,
             .h = h,
             .avg_luma = frame_compute_avg_luma(raw, w, h),
-            .ts_ms = utils_get_time_ms()
+            .ts_ms = now_ms()
         };
 
         if (xQueueSend(q_frame_ready, &msg, portMAX_DELAY) != pdPASS) {
@@ -347,7 +355,7 @@ static void vDetectTask(void *pvParameters)
             xSemaphoreGive(xFrameFreeSem);
             timing_gpio_set_vision(false);
 
-            face_box_msg_t no_box = { .valid = 0, .ts_ms = utils_get_time_ms() };
+            face_box_msg_t no_box = { .valid = 0, .ts_ms = now_ms() };
             (void)xQueueOverwrite(q_face_box, &no_box);
 
             vision_result_t res = {
@@ -372,7 +380,7 @@ static void vDetectTask(void *pvParameters)
 
         face_box_msg_t box_msg = {
             .valid = (found > 0) ? 1U : 0U,
-            .ts_ms = utils_get_time_ms()
+            .ts_ms = now_ms()
         };
         memcpy(box_msg.box, box, sizeof(box));
         (void)xQueueOverwrite(q_face_box, &box_msg);
@@ -470,9 +478,10 @@ static void vBehaviourTask(void *pvParameters)
     robot_state_t state = STATE_IDLE;
     robot_state_t prev_state = STATE_IDLE;
     uint32_t asleep_since = 0;
-    uint32_t last_face_ms = utils_get_time_ms();
+    uint32_t last_face_ms = now_ms();
     uint32_t smug_until_ms = 0;
     bool was_asleep = false;
+    uint8_t vote_hist = 0; /* 1 bit per classified frame, newest in bit 0, 1 = asleep */
     uint32_t frame_count = 0;
 
     (void)xEventGroupSetBits(xOutputEvents, state_to_evt_bit(state));
@@ -480,21 +489,31 @@ static void vBehaviourTask(void *pvParameters)
     for (;;) {
         vision_result_t res;
         BaseType_t got = xQueueReceive(q_vision_result, &res, pdMS_TO_TICKS(100));
-        uint32_t now = utils_get_time_ms();
+        uint32_t now = now_ms();
 
         if (got == pdTRUE) {
             frame_count++;
+            int votes = -1;
             if (res.too_dark) {
                 state = STATE_TOO_DARK;
                 was_asleep = false;
+                vote_hist = 0;
             } else if (!res.face_detected) {
-                was_asleep = false;
+                /* One missed detection should not restart the asleep timer */
+                if ((now - last_face_ms) >= NO_FACE_GRACE_MS) {
+                    was_asleep = false;
+                    vote_hist = 0;
+                }
                 if (state == STATE_TOO_DARK || (now - last_face_ms) >= IDLE_TIMEOUT_MS) {
                     state = STATE_IDLE;
                 }
             } else {
                 last_face_ms = now;
-                if (res.asleep) {
+                vote_hist = (uint8_t)((vote_hist << 1) | (res.asleep ? 1U : 0U));
+                votes = __builtin_popcount(vote_hist & VOTE_MASK);
+                /* Hysteresis: 4 of the last 5 frames to start, fewer than 2 of 5 to stop */
+                bool asleep_now = was_asleep ? (votes >= VOTE_STAY) : (votes >= VOTE_ENTER);
+                if (asleep_now) {
                     if (!was_asleep) {
                         asleep_since = now;
                         was_asleep = true;
@@ -524,9 +543,10 @@ static void vBehaviourTask(void *pvParameters)
                 app_log("[%s] no face   det=%u ms e2e=%u ms\r\n", state_name(state),
                         (unsigned)res.detect_ms, (unsigned)e2e_ms);
             } else {
-                app_log("[%s] %s p=%d.%d%% det=%u cls=%u e2e=%u ms%s\r\n", state_name(state),
-                        res.asleep ? "ASLEEP" : "awake ", res.asleep_permille / 10,
-                        res.asleep_permille % 10, (unsigned)res.detect_ms,
+                app_log("[%s] %s p=%d.%d%% vote=%d/%u det=%u cls=%u e2e=%u ms%s\r\n",
+                        state_name(state), res.asleep ? "ASLEEP" : "awake ",
+                        res.asleep_permille / 10, res.asleep_permille % 10, votes,
+                        (unsigned)VOTE_WINDOW, (unsigned)res.detect_ms,
                         (unsigned)res.classify_ms, (unsigned)e2e_ms,
                         (state == STATE_MAD) ? " <<< ALERT" : "");
             }
