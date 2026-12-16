@@ -5,6 +5,7 @@
 #include "capture.h"
 #include "doze.h"
 #include "utils.h"
+#include "rtos_app.h"
 
 static int32_t ml_data[CNN_NUM_OUTPUTS];
 static q15_t ml_softmax[CNN_NUM_OUTPUTS];
@@ -17,7 +18,7 @@ int doze_classify_rtos(const uint8_t *raw, const uint8_t box[4], SemaphoreHandle
         return -1;
     }
 
-    uint32_t t0 = utils_get_time_ms();
+    uint32_t t0 = now_ms();
     crop_rect_t rect;
     crop_prepare_rect(box, &rect);
 
@@ -47,7 +48,7 @@ int doze_classify_rtos(const uint8_t *raw, const uint8_t box[4], SemaphoreHandle
     if (xSemaphoreTake(cnn_done_sem, pdMS_TO_TICKS(500)) != pdTRUE) {
         cnn_disable();
         if (out_ms != NULL) {
-            *out_ms = utils_get_time_ms() - t0;
+            *out_ms = now_ms() - t0;
         }
         return -1;
     }
@@ -58,7 +59,7 @@ int doze_classify_rtos(const uint8_t *raw, const uint8_t box[4], SemaphoreHandle
 
     *asleep_permille = (1000 * ml_softmax[1] + 0x4000) >> 15; // class 1 = asleep
     if (out_ms != NULL) {
-        *out_ms = utils_get_time_ms() - t0;
+        *out_ms = now_ms() - t0;
     }
     return (ml_softmax[1] > ml_softmax[0]) ? 1 : 0;
 }

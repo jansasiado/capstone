@@ -30,6 +30,7 @@
 #include "post_process.h"
 #include "MAXCAM_Debug.h"
 #include "cnn_1.h"
+#include "rtos_app.h"
 
 #define S_MODULE_NAME "facedetection"
 
@@ -65,7 +66,7 @@ int face_detect_run_cnn(const uint8_t *raw, SemaphoreHandle_t cnn_done_sem, uint
         return -1;
     }
 
-    uint32_t t0 = utils_get_time_ms();
+    uint32_t t0 = now_ms();
 
     /* Drain any stale completion token before starting CNN */
     (void)xSemaphoreTake(cnn_done_sem, 0);
@@ -103,7 +104,7 @@ int face_detect_run_cnn(const uint8_t *raw, SemaphoreHandle_t cnn_done_sem, uint
     if (xSemaphoreTake(cnn_done_sem, pdMS_TO_TICKS(500)) != pdTRUE) {
         cnn_disable();
         if (out_ms != NULL) {
-            *out_ms = utils_get_time_ms() - t0;
+            *out_ms = now_ms() - t0;
         }
         return -1;
     }
@@ -112,7 +113,7 @@ int face_detect_run_cnn(const uint8_t *raw, SemaphoreHandle_t cnn_done_sem, uint
     cnn_disable();
 
     if (out_ms != NULL) {
-        *out_ms = utils_get_time_ms() - t0;
+        *out_ms = now_ms() - t0;
     }
     return detected;
 }
