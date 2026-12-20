@@ -1,10 +1,16 @@
 #include <string.h>
+#include "FreeRTOS.h"
+#include "task.h"
+#include "semphr.h"
 #include "actuators.h"
 #include "mxc_device.h"
 #include "mxc_pins.h"
+#include "mxc_sys.h"
+#include "nvic_table.h"
 #include "gpio.h"
 #include "tmr.h"
 #include "i2c.h"
+#include "i2c_regs.h"
 #include "led.h"
 
 /* --------------------------------------------------------------------------
@@ -12,8 +18,8 @@
  * Period = 20 ms -> 18432 ticks; 1.0 ms = 922 ticks, 2.0 ms = 1843 ticks
  * -------------------------------------------------------------------------- */
 #define SERVO_PWM_PERIOD_TICKS  18432U
-#define SERVO_MIN_PULSE_TICKS   922U
-#define SERVO_MAX_PULSE_TICKS   1843U
+#define SERVO_MIN_PULSE_TICKS   461U
+#define SERVO_MAX_PULSE_TICKS   2028U
 
 static uint32_t s_last_pan_ticks = 0;
 static uint32_t s_last_tilt_ticks = 0;
@@ -27,11 +33,6 @@ static float clampf(float val, float lo, float hi)
         return hi;
     }
     return val;
-}
-
-static uint32_t us_to_ticks(float us)
-{
-    return (uint32_t)(us * 0.9216f + 0.5f);
 }
 
 static uint32_t deg_to_ticks(float deg)
@@ -75,10 +76,10 @@ static int init_servo_timer(mxc_tmr_regs_t *tmr, const mxc_gpio_cfg_t *pin_cfg, 
 
 int servo_init(void)
 {
-    uint32_t pan_stop = us_to_ticks(PAN_STOP_US);
+    uint32_t pan_home = deg_to_ticks(PAN_HOME_DEG);
     uint32_t tilt_home = deg_to_ticks(TILT_HOME_DEG);
 
-    int err = init_servo_timer(MXC_TMR3, &gpio_cfg_tmr3, pan_stop);
+    int err = init_servo_timer(MXC_TMR3, &gpio_cfg_tmr3, pan_home);
     if (err != E_NO_ERROR) {
         return err;
     }
@@ -87,30 +88,49 @@ int servo_init(void)
         return err;
     }
 
-    s_last_pan_ticks = pan_stop;
+    s_last_pan_ticks = pan_home;
     s_last_tilt_ticks = tilt_home;
     return E_NO_ERROR;
 }
 
-void servo_set_pan_velocity(float speed)
+void servo_set_angles(float pan_deg, float tilt_deg)
 {
-    speed = clampf(speed, -PAN_MAX_SPEED, PAN_MAX_SPEED);
-    if (speed > -0.01f && speed < 0.01f) {
-        speed = 0.0f;
-    }
+    pan_deg = clampf(pan_deg, PAN_MIN_DEG, PAN_MAX_DEG);
+    tilt_deg = clampf(tilt_deg, TILT_MIN_DEG, TILT_MAX_DEG);
 
-    uint32_t pan_ticks = us_to_ticks(PAN_STOP_US + speed * PAN_SPAN_US);
+    uint32_t pan_ticks = deg_to_ticks(pan_deg);
+    uint32_t tilt_ticks = deg_to_ticks(tilt_deg);
+
     if (pan_ticks != s_last_pan_ticks) {
         servo_write_pwm(MXC_TMR3, pan_ticks);
         s_last_pan_ticks = pan_ticks;
     }
+    if (tilt_ticks != s_last_tilt_ticks) {
+        servo_write_pwm(MXC_TMR4, tilt_ticks);
+        s_last_tilt_ticks = tilt_ticks;
+    }
 }
 
-void servo_set_tilt_angle(float tilt_deg)
+uint32_t servo_us_to_ticks(uint16_t pulse_us)
 {
-    tilt_deg = clampf(tilt_deg, TILT_MIN_DEG, TILT_MAX_DEG);
+    if (pulse_us < 500U) {
+        pulse_us = 500U;
+    } else if (pulse_us > 2500U) {
+        pulse_us = 2500U;
+    }
+    /* 7.3728 MHz / 8 = 921.6 kHz -> 0.9216 ticks/us */
+    return ((uint32_t)pulse_us * 9216U + 5000U) / 10000U;
+}
 
-    uint32_t tilt_ticks = deg_to_ticks(tilt_deg);
+void servo_set_pulse_us(uint16_t pan_us, uint16_t tilt_us)
+{
+    uint32_t pan_ticks = servo_us_to_ticks(pan_us);
+    uint32_t tilt_ticks = servo_us_to_ticks(tilt_us);
+
+    if (pan_ticks != s_last_pan_ticks) {
+        servo_write_pwm(MXC_TMR3, pan_ticks);
+        s_last_pan_ticks = pan_ticks;
+    }
     if (tilt_ticks != s_last_tilt_ticks) {
         servo_write_pwm(MXC_TMR4, tilt_ticks);
         s_last_tilt_ticks = tilt_ticks;
@@ -187,29 +207,165 @@ void status_led_set(robot_state_t state, uint8_t anim_phase)
 #define OLED_PAGES     (OLED_HEIGHT / 8)
 #define OLED_FB_BYTES  (OLED_WIDTH * OLED_PAGES)
 
+#define OLED_I2C_ERR_MASK                                              \
+    (MXC_F_I2C_INTFL0_ARB_ERR | MXC_F_I2C_INTFL0_TO_ERR |              \
+     MXC_F_I2C_INTFL0_ADDR_NACK_ERR | MXC_F_I2C_INTFL0_DATA_ERR |      \
+     MXC_F_I2C_INTFL0_DNR_ERR | MXC_F_I2C_INTFL0_START_ERR |           \
+     MXC_F_I2C_INTFL0_STOP_ERR)
+
 static uint8_t s_oled_fb[OLED_FB_BYTES];
 static bool s_oled_present = false;
 
+static uint8_t s_oled_tx_buf[1 + OLED_WIDTH];
+static volatile size_t s_oled_tx_len = 0;
+static volatile size_t s_oled_tx_idx = 0;
+static volatile int s_oled_tx_err = E_NO_ERROR;
+static SemaphoreHandle_t s_oled_i2c_sem = NULL;
+
+static void i2c1_oled_isr(void)
+{
+    uint32_t fl0 = OLED_I2C->intfl0;
+    BaseType_t woken = pdFALSE;
+
+    if ((fl0 & OLED_I2C_ERR_MASK) != 0U) {
+        OLED_I2C->inten0 = 0;
+        OLED_I2C->inten1 = 0;
+        OLED_I2C->intfl0 = fl0;
+        OLED_I2C->txctrl0 |= MXC_F_I2C_TXCTRL0_FLUSH;
+        OLED_I2C->mstctrl |= MXC_F_I2C_MSTCTRL_STOP;
+        s_oled_tx_err = E_COMM_ERR;
+        if (s_oled_i2c_sem != NULL) {
+            xSemaphoreGiveFromISR(s_oled_i2c_sem, &woken);
+            portYIELD_FROM_ISR(woken);
+        }
+        return;
+    }
+
+    if (s_oled_tx_idx < s_oled_tx_len) {
+        while (s_oled_tx_idx < s_oled_tx_len &&
+               !(OLED_I2C->status & MXC_F_I2C_STATUS_TX_FULL)) {
+            OLED_I2C->fifo = s_oled_tx_buf[s_oled_tx_idx++];
+        }
+        OLED_I2C->intfl0 = MXC_F_I2C_INTFL0_TX_THD;
+        if (s_oled_tx_idx == s_oled_tx_len) {
+            OLED_I2C->mstctrl |= MXC_F_I2C_MSTCTRL_STOP;
+            OLED_I2C->inten0 = MXC_F_I2C_INTEN0_STOP | OLED_I2C_ERR_MASK;
+        }
+        return;
+    }
+
+    if ((fl0 & MXC_F_I2C_INTFL0_STOP) != 0U) {
+        OLED_I2C->inten0 = 0;
+        OLED_I2C->inten1 = 0;
+        OLED_I2C->intfl0 = fl0;
+        s_oled_tx_err = E_NO_ERROR;
+        if (s_oled_i2c_sem != NULL) {
+            xSemaphoreGiveFromISR(s_oled_i2c_sem, &woken);
+            portYIELD_FROM_ISR(woken);
+        }
+    }
+}
+
+/* Reset and reconfigure I2C1 without calling MXC_I2C_Recover(), which uses
+ * MXC_Delay() and can hang once FreeRTOS replaces SysTick_Handler. */
+static void oled_recover_bus(void)
+{
+    NVIC_DisableIRQ(I2C1_IRQn);
+    OLED_I2C->inten0 = 0;
+    OLED_I2C->inten1 = 0;
+    MXC_I2C_Reset(OLED_I2C);
+    MXC_SYS_ClockEnable(MXC_SYS_PERIPH_CLOCK_I2C1);
+    OLED_I2C->ctrl = MXC_F_I2C_CTRL_EN | MXC_F_I2C_CTRL_MST_MODE;
+    MXC_I2C_ClearRXFIFO(OLED_I2C);
+    MXC_I2C_ClearTXFIFO(OLED_I2C);
+    MXC_I2C_SetTXThreshold(OLED_I2C, 2);
+    MXC_I2C_SetRXThreshold(OLED_I2C, 6);
+    MXC_I2C_SetFrequency(OLED_I2C, MXC_I2C_FAST_SPEED);
+    MXC_I2C_ClearFlags(OLED_I2C, 0x00FFFFFFU, 0x00000007U);
+    NVIC_ClearPendingIRQ(I2C1_IRQn);
+    NVIC_EnableIRQ(I2C1_IRQn);
+}
+
+void oled_rtos_init(void)
+{
+    if (!s_oled_present || s_oled_i2c_sem != NULL) {
+        return;
+    }
+
+    s_oled_i2c_sem = xSemaphoreCreateBinary();
+    configASSERT(s_oled_i2c_sem != NULL);
+
+    NVIC_SetPriority(I2C1_IRQn, configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY);
+    MXC_NVIC_SetVector(I2C1_IRQn, i2c1_oled_isr);
+}
+
 static int oled_write_bytes(uint8_t control, const uint8_t *data, size_t len)
 {
-    uint8_t buf[1 + 128];
-    if (len > 128) {
+    if (len > OLED_WIDTH) {
         return E_BAD_PARAM;
     }
-    buf[0] = control;
-    memcpy(&buf[1], data, len);
 
-    mxc_i2c_req_t req = {
-        .i2c = OLED_I2C,
-        .addr = OLED_ADDR,
-        .tx_buf = buf,
-        .tx_len = (unsigned int)(len + 1U),
-        .rx_buf = NULL,
-        .rx_len = 0,
-        .restart = 0,
-        .callback = NULL
-    };
-    return MXC_I2C_MasterTransaction(&req);
+    s_oled_tx_buf[0] = control;
+    memcpy(&s_oled_tx_buf[1], data, len);
+
+    if (s_oled_i2c_sem == NULL) {
+        mxc_i2c_req_t req = {
+            .i2c = OLED_I2C,
+            .addr = OLED_ADDR,
+            .tx_buf = s_oled_tx_buf,
+            .tx_len = (unsigned int)(len + 1U),
+            .rx_buf = NULL,
+            .rx_len = 0,
+            .restart = 0,
+            .callback = NULL
+        };
+        return MXC_I2C_MasterTransaction(&req);
+    }
+
+    if ((OLED_I2C->status & MXC_F_I2C_STATUS_BUSY) != 0U) {
+        oled_recover_bus();
+    }
+
+    (void)xSemaphoreTake(s_oled_i2c_sem, 0);
+
+    OLED_I2C->inten0 = 0;
+    OLED_I2C->inten1 = 0;
+    MXC_I2C_ClearTXFIFO(OLED_I2C);
+    MXC_I2C_ClearRXFIFO(OLED_I2C);
+    MXC_I2C_ClearFlags(OLED_I2C, 0x00FFFFFFU, 0x00000007U);
+
+    s_oled_tx_len = len + 1U;
+    s_oled_tx_idx = 0;
+    s_oled_tx_err = E_NO_ERROR;
+
+    taskENTER_CRITICAL();
+    OLED_I2C->fifo = (uint32_t)((OLED_ADDR << 1) & ~1U);
+    OLED_I2C->mstctrl |= MXC_F_I2C_MSTCTRL_START;
+    while (s_oled_tx_idx < s_oled_tx_len &&
+           !(OLED_I2C->status & MXC_F_I2C_STATUS_TX_FULL)) {
+        OLED_I2C->fifo = s_oled_tx_buf[s_oled_tx_idx++];
+    }
+    if (s_oled_tx_idx == s_oled_tx_len) {
+        OLED_I2C->mstctrl |= MXC_F_I2C_MSTCTRL_STOP;
+        OLED_I2C->inten0 = MXC_F_I2C_INTEN0_STOP | OLED_I2C_ERR_MASK;
+    } else {
+        OLED_I2C->intfl0 = MXC_F_I2C_INTFL0_TX_THD;
+        OLED_I2C->inten0 = MXC_F_I2C_INTEN0_TX_THD | OLED_I2C_ERR_MASK;
+    }
+    taskEXIT_CRITICAL();
+
+    if (xSemaphoreTake(s_oled_i2c_sem, pdMS_TO_TICKS(50)) != pdTRUE) {
+        OLED_I2C->inten0 = 0;
+        OLED_I2C->inten1 = 0;
+        oled_recover_bus();
+        return E_TIME_OUT;
+    }
+
+    int err = s_oled_tx_err;
+    if (err != E_NO_ERROR) {
+        oled_recover_bus();
+    }
+    return err;
 }
 
 static int oled_send_cmds(const uint8_t *cmds, size_t len)
@@ -308,7 +464,6 @@ int oled_init(void)
     }
 
     MXC_I2C_SetFrequency(OLED_I2C, MXC_I2C_FAST_SPEED);
-    MXC_I2C_SetTimeout(OLED_I2C, 5000);
 
     err = oled_send_cmds(init_seq, sizeof(init_seq));
     if (err != E_NO_ERROR) {
@@ -317,14 +472,14 @@ int oled_init(void)
     }
 
     s_oled_present = true;
-    oled_render_state(STATE_IDLE, 0);
+    (void)oled_render_state(STATE_IDLE, 0);
     return E_NO_ERROR;
 }
 
-void oled_render_state(robot_state_t state, uint8_t anim_phase)
+int oled_render_state(robot_state_t state, uint8_t anim_phase)
 {
     if (!s_oled_present) {
-        return;
+        return E_NO_ERROR;
     }
 
     memset(s_oled_fb, 0, sizeof(s_oled_fb));
@@ -366,13 +521,17 @@ void oled_render_state(robot_state_t state, uint8_t anim_phase)
         0x21, 0x00, 0x7F, /* Column 0..127 */
         0x22, 0x00, 0x07  /* Page 0..7 */
     };
-    if (oled_send_cmds(addr_cmds, sizeof(addr_cmds)) != E_NO_ERROR) {
-        return;
+    int err = oled_send_cmds(addr_cmds, sizeof(addr_cmds));
+    if (err != E_NO_ERROR) {
+        return err;
     }
 
     for (uint8_t page = 0; page < OLED_PAGES; page++) {
-        if (oled_write_bytes(0x40, &s_oled_fb[page * OLED_WIDTH], OLED_WIDTH) != E_NO_ERROR) {
-            break;
+        err = oled_write_bytes(0x40, &s_oled_fb[page * OLED_WIDTH], OLED_WIDTH);
+        if (err != E_NO_ERROR) {
+            return err;
         }
     }
+
+    return E_NO_ERROR;
 }

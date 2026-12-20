@@ -22,6 +22,18 @@
 #include "timing_gpio.h"
 #include "rtos_app.h"
 
+/* Set to 1 to run a repeating pan pulse-width calibration sweep (pauses camera/tracking).
+ * Set to 0 for normal tracking operation. */
+#ifndef SERVO_CAL_SWEEP
+#define SERVO_CAL_SWEEP  0
+#endif
+
+/* Set to 1 to lock onto any face in frame (skips doze/eye classifier & alert states).
+ * Set to 0 to restore full 6-state doze-detection behaviour. */
+#ifndef FACE_TRACK_ONLY
+#define FACE_TRACK_ONLY  0
+#endif
+
 #define ALERT_MS         2500U
 #define IDLE_TIMEOUT_MS  10000U
 #define SMUG_DURATION_MS 3000U
@@ -162,6 +174,7 @@ static const char *state_name(robot_state_t st)
     }
 }
 
+#if !SERVO_CAL_SWEEP
 static float clampf_local(float val, float lo, float hi)
 {
     if (val < lo) {
@@ -172,6 +185,7 @@ static float clampf_local(float val, float lo, float hi)
     }
     return val;
 }
+#endif
 
 /* --------------------------------------------------------------------------
  * Task 1: TrackTask (Priority 4 - Highest, 50 Hz periodic via vTaskDelayUntil)
@@ -182,22 +196,47 @@ static void vTrackTask(void *pvParameters)
 {
     (void)pvParameters;
 
+#if SERVO_CAL_SWEEP
+    /* Step outward from neutral (1500 us) in both directions to find min/center/max */
+    static const uint16_t cal_us[] = {
+        1500U,
+        1600U, 1800U, 2000U, 2200U, 2400U,
+        1500U,
+        1400U, 1200U, 1000U,  800U,  600U
+    };
+    const size_t n_steps = sizeof(cal_us) / sizeof(cal_us[0]);
+    size_t idx = 0;
+
+    app_log("SERVO CAL SWEEP active (pan 600..2400 us, tilt held at 1500 us)\r\n");
+
+    for (;;) {
+        uint16_t pan_us = cal_us[idx];
+        uint16_t tilt_us = 1500U;
+
+        servo_set_pulse_us(pan_us, tilt_us);
+        app_log("CAL PAN: %4u us (%4u ticks) | TILT: %4u us (%4u ticks)\r\n",
+                (unsigned)pan_us, (unsigned)servo_us_to_ticks(pan_us),
+                (unsigned)tilt_us, (unsigned)servo_us_to_ticks(tilt_us));
+
+        idx = (idx + 1U) % n_steps;
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+#else
     TickType_t xLastWakeTime = xTaskGetTickCount();
     const TickType_t xPeriod = pdMS_TO_TICKS(20); /* 50 Hz */
 
-    float pan_speed = 0.0f;
-    float est_pan_deg = 0.0f; /* Dead-reckoned pan offset from boot home */
+    float pan_deg = PAN_HOME_DEG;
     float tilt_deg = TILT_HOME_DEG;
+    float int_pan = 0.0f;
     float int_tilt = 0.0f;
     float prev_ex = 0.0f;
     float prev_ey = 0.0f;
     uint32_t shake_tick = 0;
 
-    track_mode_msg_t mode_msg = { .mode = TRACK_CENTER };
+    track_mode_msg_t mode_msg = { .mode = FACE_TRACK_ONLY ? TRACK_FOLLOW : TRACK_CENTER };
     face_box_msg_t box_msg = { .valid = 0 };
 
-    servo_set_pan_velocity(0.0f);
-    servo_set_tilt_angle(tilt_deg);
+    servo_set_angles(pan_deg, tilt_deg);
 
     for (;;) {
         vTaskDelayUntil(&xLastWakeTime, xPeriod);
@@ -228,42 +267,44 @@ static void vTrackTask(void *pvParameters)
                     ey = 0.0f;
                 }
 
-                /* CR 360 pan integrates velocity mechanically -> PD velocity control */
-                float d_ex = ex - prev_ex;
-                prev_ex = ex;
-                pan_speed = (ex == 0.0f) ? 0.0f : (-PAN_DIR_SIGN * (0.45f * ex + 0.15f * d_ex));
-                pan_speed = clampf_local(pan_speed, -PAN_MAX_SPEED, PAN_MAX_SPEED);
-
-                /* Positional 180 tilt -> PID angle control */
+                int_pan = clampf_local(int_pan + ex * 0.02f, -1.0f, 1.0f);
                 int_tilt = clampf_local(int_tilt + ey * 0.02f, -1.0f, 1.0f);
+
+                float d_ex = ex - prev_ex;
                 float d_ey = ey - prev_ey;
+                prev_ex = ex;
                 prev_ey = ey;
+
+                pan_deg -= PAN_DIR_SIGN * (3.5f * ex + 0.4f * int_pan + 0.8f * d_ex);
                 tilt_deg += (3.0f * ey + 0.4f * int_tilt + 0.8f * d_ey);
             } else {
-                pan_speed = 0.0f;
                 prev_ex = 0.0f;
+                prev_ey = 0.0f;
             }
             break;
 
         case TRACK_SHAKE_NO: {
-            /* Symmetric +/-0.25 velocity pulses (200 ms each) so net rotation ~ 0 deg */
-            uint32_t phase = shake_tick % 20U;
-            pan_speed = (phase < 10U) ? 0.25f : -0.25f;
+            /* ~2 Hz triangle wave +/-15 deg around home pan */
+            uint32_t phase = shake_tick % 24U; /* 24 * 20 ms = 480 ms */
+            float offset = (phase < 12U) ? (-15.0f + 2.5f * (float)phase)
+                                         : (15.0f - 2.5f * (float)(phase - 12U));
+            pan_deg = PAN_HOME_DEG + offset;
             tilt_deg = TILT_HOME_DEG;
             shake_tick++;
             break;
         }
 
         case TRACK_CENTER:
+            int_pan = 0.0f;
             int_tilt = 0.0f;
             prev_ex = 0.0f;
             prev_ey = 0.0f;
-            if (est_pan_deg > 5.0f) {
-                pan_speed = -0.15f;
-            } else if (est_pan_deg < -5.0f) {
-                pan_speed = 0.15f;
+            if (pan_deg < PAN_HOME_DEG - 1.5f) {
+                pan_deg += 1.5f;
+            } else if (pan_deg > PAN_HOME_DEG + 1.5f) {
+                pan_deg -= 1.5f;
             } else {
-                pan_speed = 0.0f;
+                pan_deg = PAN_HOME_DEG;
             }
             if (tilt_deg < TILT_HOME_DEG - 1.5f) {
                 tilt_deg += 1.5f;
@@ -276,24 +317,17 @@ static void vTrackTask(void *pvParameters)
 
         case TRACK_HOLD:
         default:
-            pan_speed = 0.0f;
             break;
         }
 
-        /* Software travel clamping (R6) to prevent cable wind-up on 360 CR pan */
-        if ((est_pan_deg >= PAN_SOFT_MAX_DEG && pan_speed > 0.0f) ||
-            (est_pan_deg <= PAN_SOFT_MIN_DEG && pan_speed < 0.0f)) {
-            pan_speed = 0.0f;
-        }
-        est_pan_deg = clampf_local(est_pan_deg + pan_speed * PAN_EST_MAX_DPS * 0.02f,
-                                   PAN_SOFT_MIN_DEG, PAN_SOFT_MAX_DEG);
+        pan_deg = clampf_local(pan_deg, PAN_MIN_DEG, PAN_MAX_DEG);
         tilt_deg = clampf_local(tilt_deg, TILT_MIN_DEG, TILT_MAX_DEG);
 
         timing_gpio_set_act(true);
-        servo_set_pan_velocity(pan_speed);
-        servo_set_tilt_angle(tilt_deg);
+        servo_set_angles(pan_deg, tilt_deg);
         timing_gpio_set_act(false);
     }
+#endif
 }
 
 /* --------------------------------------------------------------------------
@@ -303,6 +337,11 @@ static void vCaptureTask(void *pvParameters)
 {
     (void)pvParameters;
 
+#if SERVO_CAL_SWEEP
+    for (;;) {
+        vTaskDelay(portMAX_DELAY);
+    }
+#else
     for (;;) {
         (void)xSemaphoreTake(xFrameFreeSem, portMAX_DELAY);
 
@@ -336,6 +375,7 @@ static void vCaptureTask(void *pvParameters)
             xSemaphoreGive(xFrameFreeSem);
         }
     }
+#endif
 }
 
 /* --------------------------------------------------------------------------
@@ -384,8 +424,31 @@ static void vDetectTask(void *pvParameters)
         };
         memcpy(box_msg.box, box, sizeof(box));
         (void)xQueueOverwrite(q_face_box, &box_msg);
-
         if (found > 0) {
+            int sum_x = (int)box[0] + (int)box[2];
+            int sum_y = (int)box[1] + (int)box[3];
+            int cx = sum_x / 2;
+            int cy = sum_y / 2;
+            int ex_pct = ((sum_x - WIDTH_DET) * 100) / WIDTH_DET;
+            int ey_pct = ((sum_y - HEIGHT_DET) * 100) / HEIGHT_DET;
+            app_log("BOX (%u,%u)-(%u,%u) c=(%d,%d) e=(%d,%d)%%\r\n",
+                    box[0], box[1], box[2], box[3], cx, cy, ex_pct, ey_pct);
+
+#if FACE_TRACK_ONLY
+            xSemaphoreGive(xFrameFreeSem);
+            timing_gpio_set_vision(false);
+
+            vision_result_t res = {
+                .face_detected = 1,
+                .too_dark = 0,
+                .asleep = 0,
+                .asleep_permille = 0,
+                .detect_ms = detect_ms,
+                .classify_ms = 0,
+                .frame_ts_ms = frame.ts_ms
+            };
+            (void)xQueueSend(q_vision_result, &res, pdMS_TO_TICKS(50));
+#else
             crop_job_t job = {
                 .raw = frame.raw,
                 .frame_ts_ms = frame.ts_ms,
@@ -396,6 +459,7 @@ static void vDetectTask(void *pvParameters)
                 xSemaphoreGive(xFrameFreeSem);
                 timing_gpio_set_vision(false);
             }
+#endif
         } else {
             xSemaphoreGive(xFrameFreeSem);
             timing_gpio_set_vision(false);
@@ -456,6 +520,10 @@ static void vClassifyTask(void *pvParameters)
  * -------------------------------------------------------------------------- */
 static track_mode_t state_to_track_mode(robot_state_t st)
 {
+#if FACE_TRACK_ONLY
+    (void)st;
+    return TRACK_FOLLOW;
+#else
     switch (st) {
     case STATE_WATCHING:
     case STATE_SUSPICIOUS:
@@ -469,12 +537,68 @@ static track_mode_t state_to_track_mode(robot_state_t st)
     default:
         return TRACK_CENTER;
     }
+#endif
 }
 
 static void vBehaviourTask(void *pvParameters)
 {
     (void)pvParameters;
 
+#if FACE_TRACK_ONLY
+    robot_state_t state = STATE_IDLE;
+    robot_state_t prev_state = STATE_IDLE;
+    uint32_t frame_count = 0;
+
+    (void)xEventGroupSetBits(xOutputEvents, state_to_evt_bit(state));
+
+    for (;;) {
+        vision_result_t res;
+        BaseType_t got = xQueueReceive(q_vision_result, &res, pdMS_TO_TICKS(100));
+        uint32_t now = now_ms();
+
+        if (got == pdTRUE) {
+            frame_count++;
+            if (res.too_dark) {
+                state = STATE_TOO_DARK;
+            } else if (!res.face_detected) {
+                state = STATE_IDLE;
+            } else {
+                state = STATE_WATCHING;
+            }
+
+            uint32_t e2e_ms = now - res.frame_ts_ms;
+            if (res.too_dark) {
+                app_log("[%s] too dark  e2e=%u ms\r\n", state_name(state), (unsigned)e2e_ms);
+            } else if (!res.face_detected) {
+                app_log("[%s] no face   det=%u ms e2e=%u ms\r\n", state_name(state),
+                        (unsigned)res.detect_ms, (unsigned)e2e_ms);
+            } else {
+                app_log("[%s] face      det=%u ms e2e=%u ms\r\n", state_name(state),
+                        (unsigned)res.detect_ms, (unsigned)e2e_ms);
+            }
+
+            if ((frame_count % 50U) == 0U) {
+                app_log("HWM(words) trk=%u cap=%u det=%u cls=%u beh=%u out=%u log=%u\r\n",
+                        (unsigned)uxTaskGetStackHighWaterMark(h_track),
+                        (unsigned)uxTaskGetStackHighWaterMark(h_capture),
+                        (unsigned)uxTaskGetStackHighWaterMark(h_detect),
+                        (unsigned)uxTaskGetStackHighWaterMark(h_classify),
+                        (unsigned)uxTaskGetStackHighWaterMark(h_behaviour),
+                        (unsigned)uxTaskGetStackHighWaterMark(h_output),
+                        (unsigned)uxTaskGetStackHighWaterMark(h_logger));
+            }
+        }
+
+        track_mode_msg_t tm = { .mode = state_to_track_mode(state) };
+        (void)xQueueOverwrite(q_track_mode, &tm);
+
+        if (got == pdTRUE || state != prev_state) {
+            (void)xEventGroupClearBits(xOutputEvents, EVT_STATE_MASK);
+            (void)xEventGroupSetBits(xOutputEvents, state_to_evt_bit(state));
+            prev_state = state;
+        }
+    }
+#else
     robot_state_t state = STATE_IDLE;
     robot_state_t prev_state = STATE_IDLE;
     uint32_t asleep_since = 0;
@@ -575,10 +699,12 @@ static void vBehaviourTask(void *pvParameters)
         (void)xQueueOverwrite(q_track_mode, &tm);
 
         if (got == pdTRUE || state != prev_state) {
+            (void)xEventGroupClearBits(xOutputEvents, EVT_STATE_MASK);
             (void)xEventGroupSetBits(xOutputEvents, state_to_evt_bit(state));
             prev_state = state;
         }
     }
+#endif
 }
 
 /* --------------------------------------------------------------------------
@@ -591,6 +717,10 @@ static void vOutputTask(void *pvParameters)
     robot_state_t cur_state = STATE_IDLE;
     robot_state_t prev_state = STATE_IDLE;
     uint8_t anim_phase = 0;
+    bool oled_dirty = true;
+    uint32_t oled_err_count = 0;
+
+    oled_rtos_init();
 
     for (;;) {
         EventBits_t bits =
@@ -615,13 +745,24 @@ static void vOutputTask(void *pvParameters)
         if (state_changed) {
             timing_gpio_set_act(true);
             prev_state = cur_state;
+            oled_dirty = true;
         }
 
         status_led_set(cur_state, anim_phase);
         buzzer_set(cur_state == STATE_MAD && ((anim_phase % 8U) < 4U));
 
-        if (state_changed || (anim_phase % 4U) == 0U) {
-            oled_render_state(cur_state, anim_phase);
+        if (oled_dirty || (anim_phase % 4U) == 0U) {
+            int oled_err = oled_render_state(cur_state, anim_phase);
+            if (oled_err == E_NO_ERROR) {
+                oled_dirty = false;
+                oled_err_count = 0;
+            } else {
+                oled_dirty = true;
+                if ((oled_err_count % 20U) == 0U) {
+                    app_log("WARN: OLED render err %d\r\n", oled_err);
+                }
+                oled_err_count++;
+            }
         }
 
         if (state_changed) {
@@ -710,7 +851,7 @@ void rtos_app_start(void)
 
     /* Initialize mailboxes */
     face_box_msg_t init_box = { .valid = 0, .ts_ms = 0 };
-    track_mode_msg_t init_mode = { .mode = TRACK_CENTER };
+    track_mode_msg_t init_mode = { .mode = FACE_TRACK_ONLY ? TRACK_FOLLOW : TRACK_CENTER };
     (void)xQueueOverwrite(q_face_box, &init_box);
     (void)xQueueOverwrite(q_track_mode, &init_mode);
 

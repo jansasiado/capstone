@@ -30,7 +30,6 @@
     "zephelin.backendHost": "127.0.0.1",
     "zephelin.backendPort": 8000,
     "zephelin.buildDir": "c:\\Users\\jansa\\Documents\\reqs\\up\\acads\\eee\\197aes\\capstone\\live\\build",
-    "zephelin.tflmModelPaths": [],
-    "cfs.toolchain.armAArch32GCC.path": "${config:cfs.sdk.path}/Tools/gcc/arm-none-eabi"
+    "zephelin.tflmModelPaths": []
   }
 }
